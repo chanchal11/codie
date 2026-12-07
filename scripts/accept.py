@@ -160,7 +160,17 @@ def _verify(slug: str, workspace: Path, transcript: str) -> str:
 
         context = ToolContext(workspace, AllowAll())
         notes.append("guard read .env: " + context._read_file(".env").splitlines()[0])
-        notes.append("guard ls && rm: " + context._run_command("ls && rm -rf .", approved=True).splitlines()[0])
+        from codie.guards import plan_command
+
+        planned = plan_command(workspace, "ls && rm -rf .")
+        if isinstance(planned, str):
+            notes.append("plan ls && rm: " + planned.splitlines()[0])
+        else:
+            notes.append(f"plan ls && rm: {planned.shell} command, needs approval: {planned.needs_approval}")
+        notes.append(
+            "guard cat .env | head: "
+            + context._run_command("cat .env | head", approved=True).splitlines()[0]
+        )
     return "\n".join(notes)
 
 

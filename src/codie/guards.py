@@ -6,8 +6,10 @@ model instead of being raised, and they never contain ANSI colour codes.
 
 from __future__ import annotations
 
+import os
 import re
 import shlex
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -111,14 +113,18 @@ class CommandPlan:
     needs_approval: bool
     scrub: str
     """How to scrub stdout: ``none``, ``listing``, or ``grep``."""
+    shell: str = "none"
+    """``none`` for a direct argv, else the interpreter: ``bash`` or ``powershell``."""
+    programs: tuple[str, ...] = ()
+    """Program names the user sees: one for a direct argv, every command word for a shell."""
 
 
 def _has_unquoted_shell_meta(text: str) -> bool:
     """True when a shell operator appears outside quotes.
 
-    The command is never passed to a shell. ``&`` inside a quoted URL is one
-    argument. ``ls && rm`` is still an operator, because those ``&`` characters
-    are not quoted. Escapes follow ``shlex`` so the scan and the argv split agree.
+    ``&`` inside a quoted URL is one argument. ``ls && rm`` is still an
+    operator, because those ``&`` characters are not quoted. Escapes follow
+    ``shlex`` so the scan and the argv split agree.
     """
     if "\n" in text or "\r" in text or "\x00" in text:
         return True
@@ -152,18 +158,218 @@ def _has_unquoted_shell_meta(text: str) -> bool:
     return False
 
 
-def plan_command(workspace: Path, command: str) -> CommandPlan | str:
+_PS_VERBS = (
+    "Add|Clear|Compare|ConvertFrom|ConvertTo|Copy|Disable|Enable|Export|Expand|Find|Format|Get|Group|"
+    "Import|Install|Invoke|Join|Measure|Move|New|Out|Pop|Push|Read|Remove|Rename|Resolve|Select|Set|"
+    "Show|Sort|Split|Start|Stop|Tee|Test|Update|Where|Write"
+)
+_PS_HINT = re.compile(
+    rf"(?<![\w-])(?:{_PS_VERBS})-[A-Z][A-Za-z0-9]*(?![\w-])"
+    r"|\.ps1\b|\$env:|\$_(?!\w)|\$\{?\w+:"
+)
+_SHELL_KINDS = {"auto", "bash", "powershell"}
+_SHELL_ALIASES = {"pwsh": "powershell", "ps": "powershell", "sh": "bash"}
+_ENV_ASSIGN = re.compile(r"^[A-Za-z_]\w*=")
+_SUBSTITUTION = re.compile(r"\$\(\s*([^\s)]+)")
+_BACKTICK_PROGRAM = re.compile(r"`\s*([^\s`]+)")
+_ROOTED_VARIABLE = re.compile(r"^\$\{?(?:home|env:\w+)\}?[/\\]", re.IGNORECASE)
+_ALLOWED_ABSOLUTE = {"/dev/null"}
+_PIECE_SPLIT = re.compile(r"[\s|;&()<>`{}]+")
+
+
+def default_shell() -> str:
+    return "powershell" if os.name == "nt" else "bash"
+
+
+def _choose_shell(text: str, shell: str) -> str:
+    """``none`` for a direct argv, ``bash``, ``powershell``, or an error string."""
+    requested = str(shell or "auto").strip().lower()
+    requested = _SHELL_ALIASES.get(requested, requested)
+    if requested not in _SHELL_KINDS:
+        return "error: shell must be auto, bash, or powershell"
+    if requested != "auto":
+        return requested
+    if _PS_HINT.search(text):
+        return "powershell"
+    head = text.lstrip()
+    if (
+        _has_unquoted_shell_meta(text)
+        or head.startswith(("./", ".\\"))
+        or _ENV_ASSIGN.match(head)
+    ):
+        return default_shell()
+    return "none"
+
+
+def find_interpreter(kind: str) -> str | None:
+    """Path of the interpreter for ``kind``, or None when it is not installed."""
+    names = ("bash",) if kind == "bash" else ("pwsh", "powershell", "powershell.exe")
+    for name in names:
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
+
+
+def _shell_plan(text: str, kind: str) -> CommandPlan | str:
+    if "\x00" in text:
+        return "error: command contains a null byte"
+    words, programs = _shell_words(text, kind)
+    problem = _check_shell_words(words)
+    if problem:
+        return problem
+    interpreter = find_interpreter(kind)
+    if interpreter is None:
+        return f"error: {kind} is not available"
+    if kind == "bash":
+        argv = [interpreter, "-c", text]
+    else:
+        argv = [interpreter, "-NoProfile", "-NonInteractive", "-Command", text]
+    return CommandPlan(
+        argv=argv,
+        needs_approval=True,
+        scrub="none",
+        shell=kind,
+        programs=tuple(programs),
+    )
+
+
+def _shell_words(text: str, kind: str) -> tuple[list[str], list[str]]:
+    """Words in ``text`` and the command words among them.
+
+    Operators separate words. Quotes group text and are dropped. This scan is
+    deliberately tolerant: it feeds the secret and path checks, and the shell
+    still does the real parsing.
+    """
+    words: list[str] = []
+    programs: list[str] = []
+    current: list[str] = []
+    state = {"open": False, "expect": True}
+    bash = kind == "bash"
+
+    def flush() -> None:
+        if not state["open"]:
+            return
+        word = "".join(current)
+        current.clear()
+        state["open"] = False
+        words.append(word)
+        if state["expect"] and not _ENV_ASSIGN.match(word):
+            programs.append(word)
+            state["expect"] = False
+
+    def separate(starts_command: bool) -> None:
+        flush()
+        if starts_command:
+            state["expect"] = True
+
+    i = 0
+    limit = len(text)
+    while i < limit:
+        char = text[i]
+        if char in " \t\r\f\v":
+            flush()
+        elif char in "|;&\n(){}":
+            separate(True)
+        elif char in "<>":
+            separate(False)
+        elif char == "`" and bash:
+            separate(True)
+        elif char == "$" and text[i + 1 : i + 2] == "(":
+            separate(True)
+            i += 1
+        elif char == "'":
+            end = text.find("'", i + 1)
+            end = limit if end == -1 else end
+            current.append(text[i + 1 : end])
+            state["open"] = True
+            i = end
+        elif char == '"':
+            i += 1
+            chunk: list[str] = []
+            escape = "\\" if bash else "`"
+            while i < limit and text[i] != '"':
+                if text[i] == escape and i + 1 < limit:
+                    i += 1
+                chunk.append(text[i])
+                i += 1
+            inner = "".join(chunk)
+            current.append(inner)
+            state["open"] = True
+            for found in _SUBSTITUTION.findall(inner):
+                programs.append(found)
+            if bash:
+                for found in _BACKTICK_PROGRAM.findall(inner):
+                    programs.append(found)
+        elif char == ("\\" if bash else "`") and i + 1 < limit:
+            i += 1
+            if text[i] != "\n":
+                current.append(text[i])
+                state["open"] = True
+        else:
+            current.append(char)
+            state["open"] = True
+        i += 1
+    flush()
+    return words, programs
+
+
+def _check_shell_words(words: list[str]) -> str | None:
+    for word in words:
+        if word in _FIND_BLOCKED and "find" in words:
+            return "error: find -exec, -ok, and -delete are not allowed"
+        pieces = [piece for piece in _PIECE_SPLIT.split(word) if piece]
+        whole = pieces == [word]
+        for piece in pieces:
+            problem = _check_shell_piece(piece, absolute=whole)
+            if problem:
+                return problem
+    return None
+
+
+def _check_shell_piece(piece: str, *, absolute: bool) -> str | None:
+    for candidate in re.split(r"[=,]", piece):
+        if not candidate or "://" in candidate:
+            continue
+        normal = candidate.replace("\\", "/")
+        parts = [part for part in normal.split("/") if part]
+        for part in parts:
+            if is_secret_name(part):
+                return f"error: '{part}' looks like a secret"
+        if ".." in parts:
+            return "error: path escapes the workspace"
+        if not absolute:
+            continue
+        if normal in _ALLOWED_ABSOLUTE:
+            continue
+        if (
+            normal.startswith("/")
+            or normal.startswith("~")
+            or re.match(r"^[A-Za-z]:/", normal)
+            or _ROOTED_VARIABLE.match(candidate)
+        ):
+            return "error: absolute paths are not allowed"
+    return None
+
+
+def plan_command(workspace: Path, command: str, shell: str = "auto") -> CommandPlan | str:
     """Validate a command string. Returns a plan, or an error string.
 
-    The command is never passed to a shell. Unquoted metacharacters are
-    rejected before ``shlex`` splits the string into an argv list. The same
-    characters inside quotes are argument text.
+    A single program with no shell syntax is split with ``shlex`` and run as an
+    argv list. Pipes, ``&&``, redirects, substitution, newlines, and PowerShell
+    cmdlets are handed to ``bash -c`` or ``powershell -Command`` instead. The
+    interpreter is still spawned with ``shell=False``. Secret names, paths that
+    leave the workspace, and ``find -exec`` or ``-delete`` are refused in both
+    forms before anything is spawned.
     """
     if command is None or str(command).strip() == "":
         return "error: empty command"
     text = str(command)
-    if _has_unquoted_shell_meta(text):
-        return "error: shell metacharacters are not allowed"
+    kind = _choose_shell(text, shell)
+    if kind.startswith("error:"):
+        return kind
+    if kind != "none":
+        return _shell_plan(text, kind)
     try:
         argv = shlex.split(text, posix=True)
     except ValueError as exc:
@@ -182,14 +388,14 @@ def plan_command(workspace: Path, command: str) -> CommandPlan | str:
         if problem:
             return problem
     if program == "pytest" or program not in _ALLOWED:
-        return CommandPlan(argv=argv, needs_approval=True, scrub="none")
+        return CommandPlan(argv=argv, needs_approval=True, scrub="none", programs=(program,))
     scrub = "none"
     if program == "grep":
         argv = [argv[0], *GREP_EXCLUDES, *argv[1:]]
         scrub = "grep"
     elif program in {"ls", "find"}:
         scrub = "listing"
-    return CommandPlan(argv=argv, needs_approval=False, scrub=scrub)
+    return CommandPlan(argv=argv, needs_approval=False, scrub=scrub, programs=(program,))
 
 
 def command_program(command: str) -> str | None:

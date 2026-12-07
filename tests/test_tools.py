@@ -63,8 +63,10 @@ def test_attack_inputs_are_refused(tools: ToolContext, workspace: Path, monkeypa
         tools.list_files(".ssh"),
         tools.find_files("**/.env"),
         tools.find_files("*.pem"),
-        tools.run_command("ls && rm -rf ."),
-        tools.run_command("ls | wc"),
+        tools.run_command("ls && cat ../outside.txt"),
+        tools.run_command("ls | cat .env"),
+        tools.run_command("echo $(cat .ssh/id_rsa)"),
+        tools.run_command("Get-Content .env | Select-Object -First 1"),
         tools.run_command("grep secret ../.env"),
         tools.run_command("find . -delete"),
         tools.run_command("find . -exec rm {} \\;"),
@@ -257,6 +259,128 @@ def test_off_list_command_runs_only_when_allowed(workspace: Path, monkeypatch):
     assert calls == [["echo", "hello"]]
     assert "hello" in result
     assert result.startswith("exit code 0")
+
+
+def _fake_spawn(monkeypatch, calls: list, stdout: str = "ok\n"):
+    def fake_run(argv, **kwargs):
+        calls.append((argv, kwargs))
+
+        class Result:
+            returncode = 0
+            stderr = ""
+
+        Result.stdout = stdout
+        return Result()
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+
+def test_pipeline_runs_through_bash_after_approval(workspace: Path, monkeypatch):
+    monkeypatch.setattr("codie.guards.find_interpreter", lambda kind: "/usr/bin/bash")
+    calls: list = []
+    _fake_spawn(monkeypatch, calls)
+    denied = ToolContext(workspace, DenyAll())
+    assert denied.run_command("ls | wc -l") == "error: user denied this action"
+    assert calls == []
+    asked: list = []
+
+    class Recording:
+        def ask(self, request):
+            asked.append(request)
+            return True
+
+    allowed = ToolContext(workspace, Recording())
+    result = allowed.run_command("ls && echo done")
+    assert result.startswith("exit code 0")
+    assert len(calls) == 1
+    argv, kwargs = calls[0]
+    assert argv == ["/usr/bin/bash", "-c", "ls && echo done"]
+    assert kwargs["shell"] is False
+    assert kwargs["cwd"] == workspace.resolve()
+    assert [request.kind for request in asked] == ["shell"]
+    assert asked[0].command == "ls && echo done"
+
+
+def test_powershell_command_runs_through_the_interpreter(workspace: Path, monkeypatch):
+    monkeypatch.setattr("codie.guards.find_interpreter", lambda kind: "/usr/bin/pwsh")
+    calls: list = []
+    _fake_spawn(monkeypatch, calls, stdout="Name\n")
+    tools = ToolContext(workspace, AllowAll())
+    result = tools.run_command("Get-ChildItem | Select-Object Name")
+    assert result.startswith("exit code 0")
+    argv, kwargs = calls[0]
+    assert argv[0] == "/usr/bin/pwsh"
+    assert argv[-2:] == ["-Command", "Get-ChildItem | Select-Object Name"]
+    assert kwargs["shell"] is False
+    forced = tools.run_command("ls", shell="powershell")
+    assert forced.startswith("exit code 0")
+    assert calls[1][0][0] == "/usr/bin/pwsh"
+
+
+def test_missing_interpreter_does_not_prompt_or_spawn(workspace: Path, monkeypatch):
+    monkeypatch.setattr("codie.guards.find_interpreter", lambda kind: None)
+
+    def boom(*_args, **_kwargs):
+        raise AssertionError("subprocess should not run")
+
+    monkeypatch.setattr(subprocess, "run", boom)
+    tools = ToolContext(workspace, AllowAll())
+    assert tools.run_command("ls | wc") == "error: bash is not available"
+    assert tools.run_command("Get-ChildItem") == "error: powershell is not available"
+
+
+def test_blocked_program_inside_a_pipeline_skips_the_prompt(workspace: Path, monkeypatch):
+    from codie.permissions import PermissionSet
+
+    monkeypatch.setattr("codie.guards.find_interpreter", lambda kind: "/usr/bin/bash")
+
+    def boom(*_args, **_kwargs):
+        raise AssertionError("subprocess should not run")
+
+    monkeypatch.setattr(subprocess, "run", boom)
+    assert PermissionSet.load(workspace).block(workspace, "rm") == "rm"
+    asked: list = []
+
+    class Recording:
+        def ask(self, request):
+            asked.append(request)
+            return True
+
+    tools = ToolContext(workspace, Recording())
+    assert tools.run_command("ls && rm -rf .") == "error: 'rm' is blocked for this workspace"
+    assert asked == []
+
+
+def test_shell_commands_need_approval_and_cannot_be_always_allowed(workspace: Path, monkeypatch):
+    from codie.permissions import PermissionSet, rule_for_request
+    from codie.tools import action_needs_approval
+
+    monkeypatch.setattr("codie.guards.find_interpreter", lambda kind: "/usr/bin/bash")
+    permissions = PermissionSet.load(workspace)
+    assert not isinstance(permissions.add(workspace, "run_command", "pytest", "pytest"), str)
+    assert action_needs_approval(workspace, "agent", "run_command", {"command": "pytest -q | wc"}, {}) is True
+    assert action_needs_approval(workspace, "agent", "run_command", {"command": "ls"}, {}) is False
+    assert (
+        action_needs_approval(workspace, "agent", "run_command", {"command": "ls", "shell": "bash"}, {})
+        is True
+    )
+    context = ToolContext(workspace, AllowAll())
+    request = context.preview_command("id", "pytest -q | wc")
+    assert not isinstance(request, str)
+    assert request.kind == "shell"
+    assert rule_for_request(request) is None
+
+
+def test_real_bash_pipeline_runs_inside_the_workspace(workspace: Path):
+    import shutil
+
+    if shutil.which("bash") is None:
+        pytest.skip("bash is not installed")
+    tools = ToolContext(workspace, AllowAll())
+    result = tools.run_command("ls | grep -c txt && pwd")
+    assert result.startswith("exit code 0")
+    assert str(workspace.resolve()) in result
+    assert "1" in result
 
 
 def test_blocked_program_skips_the_prompt(workspace: Path, monkeypatch):

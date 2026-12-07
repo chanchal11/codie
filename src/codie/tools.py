@@ -89,10 +89,18 @@ class RunCommandArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
     command: str = Field(
         description=(
-            "One command with no shell syntax. Quote an argument that contains "
-            "& | ; > < ` or $, such as a URL query string. Free commands run immediately. "
-            "Other bare programs wait for the user."
+            "A program and its arguments, or a bash or PowerShell command line with pipes, &&, ||, ;, "
+            "redirects, $(), or cmdlets. "
+            "To run a Python file, pass python path/to/file.py and read its output. "
+            "A lone ls, cat, head, tail, wc, grep, find, or pwd runs immediately. "
+            "Everything else waits for the user."
         )
+    )
+    shell: str = Field(
+        default="auto",
+        description=(
+            "auto picks bash or PowerShell from the syntax. Set bash or powershell to force one."
+        ),
     )
 
 
@@ -222,14 +230,15 @@ def action_needs_approval(workspace: Path, mode: str, name: str, args: dict, mcp
             return False
         return True
     if name == "run_command":
-        plan = plan_command(workspace, str(args.get("command", "")))
+        plan = plan_command(workspace, str(args.get("command", "")), str(args.get("shell") or "auto"))
         if isinstance(plan, str) or not plan.needs_approval:
             return False
         permissions = PermissionSet.load(workspace)
-        program = plan.argv[0]
-        if permissions.is_blocked(program):
+        if any(permissions.is_blocked(name) for name in plan.programs):
             return False
-        if program == "pytest" and permissions.allows("run_command", "pytest"):
+        if plan.shell != "none":
+            return True
+        if plan.programs[0] == "pytest" and permissions.allows("run_command", "pytest"):
             return False
         return True
     return False
@@ -287,9 +296,9 @@ class ToolContext:
         self.sink.step(f"<- {summarize_result('edit_file', result)}")
         return result
 
-    def run_command(self, command: str, *, approved: bool | None = None) -> str:
+    def run_command(self, command: str, shell: str = "auto", *, approved: bool | None = None) -> str:
         self.sink.step(format_call("run_command", {"command": command}))
-        result = self._run_command(command, approved=approved)
+        result = self._run_command(command, shell, approved=approved)
         self.sink.step(f"<- {summarize_result('run_command', result)}")
         return result
 
@@ -356,16 +365,16 @@ class ToolContext:
             path=path,
         )
 
-    def preview_command(self, call_id: str, command: str) -> ApprovalRequest | str:
-        plan = plan_command(self.workspace, command)
+    def preview_command(self, call_id: str, command: str, shell: str = "auto") -> ApprovalRequest | str:
+        plan = plan_command(self.workspace, command, shell)
         if isinstance(plan, str):
             return plan
         if not plan.needs_approval:
             return "error: command does not need approval"
-        program = plan.argv[0]
-        if PermissionSet.load(self.workspace).is_blocked(program):
-            return f"error: '{program}' is blocked for this workspace"
-        kind = "pytest" if program == "pytest" else "command"
+        blocked = self._blocked_program(plan)
+        if blocked:
+            return f"error: '{blocked}' is blocked for this workspace"
+        kind = _command_kind(plan)
         return ApprovalRequest(
             call_id=call_id,
             kind=kind,
@@ -409,7 +418,11 @@ class ToolContext:
             if name == "edit_file":
                 return self.edit_file(args["path"], args["old"], args["new"], approved=approved)
             if name == "run_command":
-                return self.run_command(args["command"], approved=approved)
+                return self.run_command(
+                    args["command"],
+                    str(args.get("shell") or "auto"),
+                    approved=approved,
+                )
             if name == "web_search":
                 return self.web_search(args["query"])
             if name == "grep":
@@ -445,9 +458,12 @@ class ToolContext:
             ("edit_file", "Replace one exact snippet in a file. A human approves the diff first.", EditFileArgs, self.edit_file),
             (
                 "run_command",
-                "Run one command with no shell. Quote arguments that contain & | ; > < ` or $, "
-                "such as a URL query string. Free: ls cat head tail wc grep find pwd. "
-                "pytest and any other bare program wait for the user. A blocked program must not be retried.",
+                "Run a program, or a bash or PowerShell command line with pipes, &&, ||, ;, redirects, $(), or cmdlets. "
+                "shell is auto, bash, or powershell. "
+                "To run a Python file, pass python path/to/file.py. "
+                "A lone ls cat head tail wc grep find pwd runs at once. "
+                "pytest, shell syntax, and any other program wait for the user. A blocked program must not be retried. "
+                "Secrets, paths outside the folder, and find -exec or -delete are refused.",
                 RunCommandArgs,
                 self.run_command,
             ),
@@ -626,15 +642,19 @@ class ToolContext:
                 return f"error: file is not valid Python ({exc.msg}{line})"
         return current, updated
 
-    def _run_command(self, command: str, *, approved: bool | None) -> str:
-        plan = plan_command(self.workspace, command)
+    def _blocked_program(self, plan) -> str | None:
+        permissions = PermissionSet.load(self.workspace)
+        return next((name for name in plan.programs if permissions.is_blocked(name)), None)
+
+    def _run_command(self, command: str, shell: str = "auto", *, approved: bool | None) -> str:
+        plan = plan_command(self.workspace, command, shell)
         if isinstance(plan, str):
             return plan
-        program = plan.argv[0]
-        if PermissionSet.load(self.workspace).is_blocked(program):
-            return f"error: '{program}' is blocked for this workspace"
+        blocked = self._blocked_program(plan)
+        if blocked:
+            return f"error: '{blocked}' is blocked for this workspace"
         if plan.needs_approval:
-            kind = "pytest" if program == "pytest" else "command"
+            kind = _command_kind(plan)
             request = ApprovalRequest(
                 call_id="",
                 kind=kind,
@@ -673,7 +693,8 @@ class ToolContext:
         elif plan.scrub == "grep":
             output = scrub_grep(output)
         output = output.strip("\n")
-        head = _command_head(plan.argv, completed.returncode, output)
+        shown = list(plan.programs[:1]) if plan.shell != "none" and plan.programs else plan.argv
+        head = _command_head(shown, completed.returncode, output)
         body = cap_output(output)
         if body:
             return f"{head}\n{body}"
@@ -979,6 +1000,12 @@ def _secret_in(path: Path) -> str:
         if is_secret_name(part):
             return part
     return path.name
+
+
+def _command_kind(plan) -> str:
+    if plan.shell != "none":
+        return "shell"
+    return "pytest" if plan.programs[0] == "pytest" else "command"
 
 
 def _command_head(argv: list[str], code: int, output: str) -> str:

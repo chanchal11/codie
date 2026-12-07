@@ -108,6 +108,8 @@ class CliApprover:
         if request.kind == "command":
             self._output("b blocks this program for this workspace.")
             self._output(f"{request.summary}\nAllow? [y/N/b] ", end="")
+        elif request.kind == "shell":
+            self._output(f"{request.summary}\nAllow? [y/N] ", end="")
         else:
             self._output("a always allows this action for this workspace.")
             self._output(f"{request.summary}\nAllow? [y/N] ", end="")

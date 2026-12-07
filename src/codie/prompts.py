@@ -73,13 +73,17 @@ def _tool_text(mode: str) -> str:
                 "- edit_file(path, old, new): replace one exact snippet. Prefer this for a small change. A human approves the diff.",
                 "- write_file(path, content): replace a file with its full new text, including every function and test that is already there. "
                 "Use this for a new file or a rewrite. Never write an empty file or a placeholder. A human approves the diff before it is written.",
-                "- run_command(command): one command and no shell. Free commands: ls, cat, head, tail, wc, grep, find, pwd. "
-                "Quote an argument that contains & | ; > < ` or $, such as a URL query string. "
-                "Unquoted operators are rejected. "
+                "- run_command(command, shell): a program and its arguments, or a bash or PowerShell command line. "
+                "Pipes, &&, ||, ;, redirects, $(), and cmdlets such as Get-ChildItem | Select-Object Name are allowed. "
+                "shell is auto by default and picks bash or PowerShell from the syntax. Set shell to bash or powershell to force one. "
+                "A lone ls, cat, head, tail, wc, grep, find, or pwd runs at once. Shell syntax and every other program wait for the user, "
+                "who allows it once, denies it, or (for a single program) blocks it. "
+                "Secrets, paths outside this folder, and find with -exec or -delete are refused even inside a pipeline. "
+                "To run a Python file, call this tool with python path/to/file.py and read that output. "
                 "To run the tests, call this tool with pytest -q. That call is the approval request. Do not ask for permission in your message. "
-                "Any other bare program is still requested with this tool. The user then allows it once, denies it, or blocks that program. "
                 "Do not refuse a command only because it is not in the free list. "
-                "If a program is blocked, do not retry it. If a command fails, call this tool again with a different command.",
+                "If a program is blocked, do not retry it. "
+                "If a command fails for another reason, read the error and call this tool again with a corrected command.",
                 "When the user asks you to fix failing tests, call run_command with pytest -q, read the code and the failing test, "
                 "fix the cause with edit_file or write_file, then call pytest -q again. Do not stop after listing the folder.",
                 "When you add a function, keep the existing code, add the function, add a test, then run pytest -q.",

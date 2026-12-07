@@ -2,6 +2,8 @@
 
 from pathlib import Path
 
+import pytest
+
 from codie.guards import cap_output, check_path, plan_command, strip_ansi
 
 
@@ -57,9 +59,6 @@ def test_command_attacks(tmp_path: Path):
     workspace = tmp_path / "ws"
     workspace.mkdir()
     refused = [
-        "ls && rm -rf .",
-        "ls | wc",
-        "ls ; rm -rf .",
         "grep secret ../.env",
         "find . -delete",
         "find . -exec rm {} \\;",
@@ -69,7 +68,17 @@ def test_command_attacks(tmp_path: Path):
         "cat /etc/passwd",
         "wc ../../etc/passwd",
         "/bin/ls",
-        "./script",
+        "cat .env | head",
+        "ls && cat ../outside.txt",
+        "ls; cat /etc/passwd",
+        "echo $(cat .ssh/id_rsa)",
+        "cat .git/config | wc",
+        "find . -delete | head",
+        "find . -exec rm {} + && ls",
+        "Get-Content .env | Select-Object -First 1",
+        "Get-Content ..\\outside.txt",
+        "Get-Content C:\\Windows\\win.ini",
+        "pytest > /tmp/out",
     ]
     for command in refused:
         result = plan_command(workspace, command)
@@ -113,6 +122,110 @@ def test_pytest_needs_approval_and_ls_does_not(tmp_path: Path):
     assert not isinstance(ls_plan, str)
     assert ls_plan.needs_approval is False
     assert ls_plan.argv == ["ls"]
+
+
+@pytest.fixture
+def interpreters(monkeypatch):
+    monkeypatch.setattr(
+        "codie.guards.find_interpreter",
+        lambda kind: "/usr/bin/bash" if kind == "bash" else "/usr/bin/pwsh",
+    )
+
+
+def test_pipelines_and_chains_become_bash_plans(tmp_path: Path, interpreters):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    for command, programs in (
+        ("ls | wc", ("ls", "wc")),
+        ("ls && rm -rf .", ("ls", "rm")),
+        ("ls ; pwd", ("ls", "pwd")),
+        ("echo hi > out.txt", ("echo",)),
+        ("echo $(pwd)", ("echo", "pwd")),
+        ("cat notes.md 2>/dev/null | wc -l", ("cat", "wc")),
+        ('python calculator.py | grep "=" | cut -d"=" -f4', ("python", "grep", "cut")),
+        ("echo a\necho b", ("echo", "echo")),
+        ("FOO=1 python run.py", ("python",)),
+        ("./script.sh", ("./script.sh",)),
+    ):
+        plan = plan_command(workspace, command)
+        assert not isinstance(plan, str), (command, plan)
+        assert plan.shell == "bash", command
+        assert plan.needs_approval is True, command
+        assert plan.argv == ["/usr/bin/bash", "-c", command], command
+        assert plan.programs == programs, command
+
+
+def test_powershell_syntax_selects_powershell(tmp_path: Path, interpreters):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    for command in (
+        "Get-ChildItem | Select-Object Name",
+        "Get-ChildItem",
+        "Copy-Item a.txt b.txt",
+        "Write-Output $env:PATH",
+        ".\\build.ps1",
+        "Get-ChildItem | Where-Object { $_.Length -gt 10 }",
+    ):
+        plan = plan_command(workspace, command)
+        assert not isinstance(plan, str), (command, plan)
+        assert plan.shell == "powershell", command
+        assert plan.needs_approval is True
+        assert plan.argv[0] == "/usr/bin/pwsh"
+        assert plan.argv[-2:] == ["-Command", command]
+        assert "-NoProfile" in plan.argv
+    cmdlet = plan_command(workspace, "Get-ChildItem | Select-Object Name")
+    assert not isinstance(cmdlet, str)
+    assert cmdlet.programs == ("Get-ChildItem", "Select-Object")
+
+
+def test_shell_argument_forces_an_interpreter(tmp_path: Path, interpreters):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    forced = plan_command(workspace, "ls", "bash")
+    assert not isinstance(forced, str)
+    assert forced.shell == "bash"
+    assert forced.needs_approval is True
+    ps = plan_command(workspace, "ls | wc", "powershell")
+    assert not isinstance(ps, str)
+    assert ps.shell == "powershell"
+    alias = plan_command(workspace, "dir", "pwsh")
+    assert not isinstance(alias, str)
+    assert alias.shell == "powershell"
+    bad = plan_command(workspace, "ls", "zsh")
+    assert isinstance(bad, str)
+    assert bad.startswith("error: shell must be")
+
+
+def test_missing_interpreter_is_an_error(tmp_path: Path, monkeypatch):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    monkeypatch.setattr("codie.guards.find_interpreter", lambda kind: None)
+    assert plan_command(workspace, "ls | wc") == "error: bash is not available"
+    assert plan_command(workspace, "Get-ChildItem") == "error: powershell is not available"
+    assert not isinstance(plan_command(workspace, "ls"), str)
+
+
+def test_guards_run_before_the_interpreter_is_looked_up(tmp_path: Path, monkeypatch):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+
+    def boom(kind):
+        raise AssertionError("interpreter looked up")
+
+    monkeypatch.setattr("codie.guards.find_interpreter", boom)
+    assert plan_command(workspace, "cat .env | head").startswith("error:")
+    assert plan_command(workspace, "ls | cat ../x").startswith("error:")
+
+
+def test_quoted_text_in_a_pipeline_stays_text(tmp_path: Path, interpreters):
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    plan = plan_command(workspace, "grep -n 'a|b' notes.md | wc -l")
+    assert not isinstance(plan, str), plan
+    url = plan_command(workspace, "curl 'https://example.com/x?a=1&b=2' | head")
+    assert not isinstance(url, str), url
+    assert not isinstance(plan_command(workspace, "echo hi | tee /dev/null"), str)
+    assert not isinstance(plan_command(workspace, "echo hi 2>/dev/null"), str)
 
 
 def test_quoted_query_string_is_one_argument(tmp_path: Path):

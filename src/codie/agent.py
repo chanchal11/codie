@@ -512,7 +512,11 @@ def _preview(context: ToolContext, call: dict) -> ApprovalRequest | str:
             str(args.get("new", "")),
         )
     if name == "run_command":
-        return context.preview_command(call["id"], str(args.get("command", "")))
+        return context.preview_command(
+            call["id"],
+            str(args.get("command", "")),
+            str(args.get("shell") or "auto"),
+        )
     if name == "switch_mode":
         return ApprovalRequest(
             call_id=call["id"],

@@ -96,6 +96,7 @@ class ApprovalModal(ModalScreen[str]):
             "edit": "Allow this edit?",
             "pytest": "Allow pytest?",
             "command": "Run this command?",
+            "shell": "Run this shell command?",
             "mode": "Switch to agent mode?",
             "guideline": "Remember this guideline?",
             "mcp": "Allow this MCP tool?",
@@ -110,7 +111,10 @@ class ApprovalModal(ModalScreen[str]):
             else:
                 if spec is not None:
                     yield Static(f"Always allow will remember: {spec[2]}")
-                yield Static("y allow once    a always    n deny")
+                if self.request.kind == "shell":
+                    yield Static("y allow once    n deny")
+                else:
+                    yield Static("y allow once    a always    n deny")
             yield RichLog(id="diff", wrap=True, markup=False, min_width=20)
             with Horizontal(id="buttons"):
                 yield Button("Deny", id="deny", variant="error")
